@@ -6,6 +6,7 @@ GET  /                      demo page
 GET  /api/state             gateway + both sample sources + recent rounds/stamps
 GET  /api/time              issue one timestamp now (503 before first calibration)
 POST /api/probe             force one probe round now
+POST /api/difference-check  cross-check secondary-minus-primary range vs tolerance
 POST /api/source/{name}     set skew/delay/stopped for ``primary`` or ``secondary``
 """
 
@@ -20,6 +21,7 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+from .check import DifferenceChecker
 from .gateway import Endpoint, GatewayClock, NotCalibrated
 from .sources import SampleSource, build_default_sources
 
@@ -38,6 +40,12 @@ class SourceConfig(BaseModel):
     skew_seconds: float | None = Field(default=None, ge=-60.0, le=60.0)
     delay_seconds: float | None = Field(default=None, ge=0.0, le=30.0)
     stopped: bool | None = None
+
+
+class DifferenceCheckRequest(BaseModel):
+    """Maximum acceptable secondary-minus-primary time difference, seconds."""
+
+    tolerance_seconds: float = Field(..., gt=0.0, le=60.0)
 
 
 def create_app(
@@ -86,9 +94,17 @@ def create_app(
         probe_timeout=PROBE_TIMEOUT,
         probe_interval=PROBE_INTERVAL,
     )
+    # The on-demand difference check reads source configuration generations so
+    # a settings change anywhere in the acceptance->result window invalidates
+    # the round (even a change that is reverted).
+    difference_checker = DifferenceChecker(
+        gateway,
+        revision_fn=lambda: (primary_source.revision, secondary_source.revision),
+    )
     app.state.primary_source = primary_source
     app.state.secondary_source = secondary_source
     app.state.gateway = gateway
+    app.state.difference_checker = difference_checker
 
     @app.get("/")
     def index() -> FileResponse:
@@ -144,6 +160,18 @@ def create_app(
                 "rtt": record.secondary.rtt,
             },
         }
+
+    @app.post("/api/difference-check")
+    @app.post("/api/check/difference")
+    def api_difference_check(config: DifferenceCheckRequest) -> dict:
+        """Run one acceptance-triggered secondary-vs-primary difference check.
+
+        The check uses a fresh concurrent UDP round and never calibrates the
+        gateway clock.  Status is one of ``pass`` / ``exceeded`` /
+        ``undetermined`` / ``retry`` (see ``app/check.py``).
+        """
+
+        return difference_checker.run(config.tolerance_seconds).as_dict()
 
     @app.post("/api/source/{name}")
     def api_configure_source(name: str, config: SourceConfig) -> dict:

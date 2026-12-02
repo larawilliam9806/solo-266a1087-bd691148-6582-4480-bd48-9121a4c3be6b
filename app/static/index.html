@@ -44,6 +44,16 @@
     .scroll { max-height:300px; overflow:auto; }
     .legend { color:var(--muted); font-size:.8rem; margin-top:8px; line-height:1.45; }
     .flash { font-size:.82rem; color:var(--warn); min-height:1.2em; }
+    .check-verdict { font-size:.95rem; font-weight:650; margin:12px 0 2px; line-height:1.5; }
+    .check-result .kv { margin-top:10px; }
+    .range-track { position:relative; height:16px; border-radius:8px; background:var(--bg); border:1px solid var(--line); margin:14px 0 4px; }
+    .range-tol { position:absolute; top:-1px; bottom:-1px; background:rgba(68,76,231,.12); border-left:1px dashed #444ce7; border-right:1px dashed #444ce7; }
+    .range-zero { position:absolute; left:50%; top:-2px; bottom:-2px; width:1px; background:var(--muted); opacity:.7; }
+    .range-delta { position:absolute; top:4px; bottom:4px; min-width:3px; border-radius:4px; background:#444ce7; }
+    .range-delta.pass { background:var(--ok); }
+    .range-delta.exceeded { background:var(--bad); }
+    .range-delta.undetermined { background:var(--warn); }
+    .range-scale { display:flex; justify-content:space-between; font-size:.72rem; color:var(--muted); font-variant-numeric: tabular-nums; }
   </style>
 </head>
 <body>
@@ -63,6 +73,20 @@
     </div>
     <div class="flash" id="flash"></div>
     <div class="legend">连续发放时会记录每次时间戳；即使切换到慢 2 秒的备源，序号靠后的时间戳也不会更早，而是经过约 4 秒的平滑追赶后与备源一致。</div>
+  </section>
+
+  <section class="card" id="check-card">
+    <h2>时差核查 · 备源减主源 <span class="pill" id="check-pill">未核查</span></h2>
+    <label><span>容许最大时差</span><input type="number" id="check-tolerance" value="0.5" step="0.1" min="0.001" max="60"> <span style="min-width:auto">秒（±容差）</span></label>
+    <div class="actions">
+      <button id="check-btn" class="primary">发起核查</button>
+    </div>
+    <div class="flash" id="check-flash"></div>
+    <div id="check-result">
+      <div class="legend">填入容许的最大时差后点击「发起核查」：服务端受理后立即对两源发起<b>同一轮</b> UDP 探测，取两源按时返回的 NTP 报文与本机单调时钟的收发时刻，算出「备源 − 主源」的时差范围；范围按去程、回程延迟可能不同建模，不假设往返对称。</div>
+    </div>
+    <div class="legend">判定：时差范围<b>全落在 ±容差内（含边界）</b>显示「达标」；与容差<b>没有交集</b>提示「两源时差超限」；部分重叠显示「无法判定」。任一源超时，或受理到出结果期间任一源设置被改过（<b>即使改回</b>），都提示「请重测」。核查只读，不触发校准，定时探测与发放照常。</div>
+    <div class="legend">演示「核查中改设置」：先把某源延迟调到接近探测超时（默认 1.0 s，例如 0.8 s）并点「应用」，再点「发起核查」后立刻点任一源的「应用」（或改一下时差再应用），结果应为「请重测」。</div>
   </section>
 
   <section class="card">
@@ -256,6 +280,107 @@ $("probe-btn").addEventListener("click", async () => {
   await fetch("/api/probe", { method: "POST" });
   $("flash").textContent = "已强制探测一轮。";
   refresh();
+});
+
+// ----- 时差核查（备源 - 主源，不对称延迟区间） -------------------------
+const CHECK_UI = {
+  pass:         { text: "达标",          cls: "ok" },
+  exceeded:     { text: "两源时差超限",  cls: "bad" },
+  undetermined: { text: "无法判定",       cls: "warn" },
+  retry:        { text: "请重测",         cls: "bad" },
+};
+
+function intervalText(src) {
+  if (!src || src.interval_low == null) return "—";
+  const state = src.ok ? "按时" : "超时";
+  return `${(src.interval_low * 1000).toFixed(1)} ~ ${(src.interval_high * 1000).toFixed(1)} ms（${state}）`;
+}
+
+function checkRangeBar(d) {
+  if (d.delta_low == null || d.delta_high == null) return "";
+  const tol = Number(d.tolerance_seconds);
+  const span = Math.max(Math.abs(d.delta_low), Math.abs(d.delta_high), tol) * 1.25;
+  const pct = (v) => ((v + span) / (2 * span)) * 100;
+  const tolLeft = pct(-tol);
+  const tolWidth = pct(tol) - pct(-tol);
+  const dLeft = pct(d.delta_low);
+  const dWidth = Math.max(pct(d.delta_high) - pct(d.delta_low), 0.5);
+  return `
+    <div class="range-track" aria-label="时差范围与容差区间">
+      <div class="range-tol" style="left:${tolLeft.toFixed(2)}%;width:${tolWidth.toFixed(2)}%"></div>
+      <div class="range-zero"></div>
+      <div class="range-delta ${d.status}" style="left:${dLeft.toFixed(2)}%;width:${dWidth.toFixed(2)}%"></div>
+    </div>
+    <div class="range-scale"><span>${(-span * 1000).toFixed(0)} ms（主慢）</span><span>0</span><span>${(span * 1000).toFixed(0)} ms（主快）</span></div>`;
+}
+
+function renderCheckResult(d) {
+  const ui = CHECK_UI[d.status] || { text: d.label || d.status, cls: "warn" };
+  pill($("check-pill"), ui.text, ui.cls);
+  const rows = [
+    ["结论", `<span class="pill ${ui.cls}">${d.label || ui.text}</span>`],
+    ["容许容差", "±" + (Number(d.tolerance_seconds) * 1000).toFixed(1) + " ms"],
+  ];
+  if (d.delta_low != null) {
+    rows.push(["时差范围 (备−主)", `${(d.delta_low * 1000).toFixed(2)} ~ ${(d.delta_high * 1000).toFixed(2)} ms`]);
+    rows.push(["范围中值", (d.delta_mid * 1000).toFixed(2) + " ms"]);
+    rows.push(["主源偏移可行区间", intervalText(d.primary)]);
+    rows.push(["备源偏移可行区间", intervalText(d.secondary)]);
+    rows.push(["主源单调 RTT", d.primary.rtt_mono_seconds != null ? (d.primary.rtt_mono_seconds * 1000).toFixed(2) + " ms" : "—"]);
+    rows.push(["备源单调 RTT", d.secondary.rtt_mono_seconds != null ? (d.secondary.rtt_mono_seconds * 1000).toFixed(2) + " ms" : "—"]);
+  } else {
+    rows.push(["主源", d.primary && d.primary.ok ? "按时应答" : "超时/无按时应答"]);
+    rows.push(["备源", d.secondary && d.secondary.ok ? "按时应答" : "超时/无按时应答"]);
+    if (d.reasons && d.reasons.length) rows.push(["重测原因", d.reasons.join("；")]);
+  }
+  rows.push(["核查耗时", (d.duration_seconds * 1000).toFixed(0) + " ms"]);
+  $("check-result").innerHTML =
+    `<div class="check-verdict">${d.message || ""}</div>` +
+    checkRangeBar(d) +
+    `<dl class="kv">${rows.map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join("")}</dl>`;
+}
+
+let checkBusy = false;
+async function runDifferenceCheck() {
+  if (checkBusy) return;
+  const tol = parseFloat($("check-tolerance").value);
+  if (!Number.isFinite(tol) || tol <= 0) {
+    $("check-flash").textContent = "请输入大于 0 的容许最大时差（秒）。";
+    pill($("check-pill"), "输入无效", "warn");
+    return;
+  }
+  checkBusy = true;
+  const btn = $("check-btn");
+  btn.disabled = true;
+  btn.textContent = "核查中…";
+  $("check-flash").textContent = "";
+  pill($("check-pill"), "核查中…", "warn");
+  try {
+    const res = await fetch("/api/difference-check", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ tolerance_seconds: tol }),
+    });
+    const data = await res.json().catch(() => null);
+    if (!res.ok || !data) {
+      const detail = data && data.detail ? (Array.isArray(data.detail) ? data.detail.map((x) => x.msg).join("；") : String(data.detail)) : "HTTP " + res.status;
+      $("check-flash").textContent = "核查请求被拒绝：" + detail;
+      pill($("check-pill"), "请求无效", "bad");
+      return;
+    }
+    renderCheckResult(data);
+  } catch (e) {
+    $("check-flash").textContent = "核查请求失败：" + e;
+    pill($("check-pill"), "请求失败", "bad");
+  } finally {
+    checkBusy = false;
+    btn.disabled = false;
+    btn.textContent = "发起核查";
+  }
+}
+$("check-btn").addEventListener("click", runDifferenceCheck);
+$("check-tolerance").addEventListener("keydown", (e) => {
+  if (e.key === "Enter") runDifferenceCheck();
 });
 
 refresh();

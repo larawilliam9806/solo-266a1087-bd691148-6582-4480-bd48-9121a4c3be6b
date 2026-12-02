@@ -43,6 +43,19 @@ class ProbeResult:
     arrived_mono: float | None = None
     # estimated server Unix time at arrival (``None`` on failure)
     server_epoch_at_arrival: float | None = None
+    # Local monotonic-clock send/receive moments of this exchange.  The
+    # monotonic clock measures the round-trip interval without being affected
+    # by wall-clock steps; the difference-check range uses them together with
+    # the NTP stamps below.
+    sent_mono: float | None = None
+    recv_mono: float | None = None
+    # The four NTP timestamps in Unix epoch seconds:
+    #   t1 = local departure, t2 = server receive,
+    #   t3 = server transmit, t4 = local arrival.
+    t1: float | None = None
+    t2: float | None = None
+    t3: float | None = None
+    t4: float | None = None
 
 
 def decode_ntp_timestamp(blob: bytes) -> float:
@@ -77,6 +90,7 @@ def probe(
     sock.settimeout(timeout)
     try:
         t1 = clock()
+        sent_mono = mono_clock()
         sock.sendto(NTP_PACKET, (host, port))
         data, _ = sock.recvfrom(512)
         t4 = clock()
@@ -102,4 +116,10 @@ def probe(
         rtt=t4 - t1,
         arrived_mono=arrived_mono,
         server_epoch_at_arrival=t4 + offset,
+        sent_mono=sent_mono,
+        recv_mono=arrived_mono,
+        t1=t1,
+        t2=t2,
+        t3=t3,
+        t4=t4,
     )

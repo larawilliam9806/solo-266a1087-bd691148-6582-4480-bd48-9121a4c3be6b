@@ -158,6 +158,20 @@ class GatewayClock:
                 self._last_error = f"{endpoint.name}: {type(exc).__name__}: {exc}"
             return ProbeResult(ok=False)
 
+    def probe_pair_now(self) -> tuple[float, ProbeResult, ProbeResult]:
+        """Run one concurrent two-source probe round.
+
+        This is the same UDP round used by :meth:`run_round` (same timeout,
+        same late-reply rejection), but it performs **no calibration and no
+        history recording**.  The on-demand difference check uses it so the
+        check is served by the probes initiated after acceptance while the
+        periodic probing/issuance loop keeps running independently.
+        """
+
+        started = self._clock()
+        primary, secondary = self._probe_pair(started)
+        return started, primary, secondary
+
     def _probe_pair(self, started: float) -> tuple[ProbeResult, ProbeResult]:
         """Probe both endpoints concurrently and reject late replies."""
 

@@ -54,6 +54,16 @@ class SampleSource:
         self._stop_event = threading.Event()
         self._sock: socket.socket | None = None
         self._thread: threading.Thread | None = None
+        # Bumped on every configure() call.  The difference check snapshots
+        # this before its probe round and again afterwards, so a settings
+        # change inside the acceptance->result window is detected even when
+        # the values are changed back before the result is produced.
+        self._revision = 0
+
+    @property
+    def revision(self) -> int:
+        with self._lock:
+            return self._revision
 
     # ----- lifecycle ---------------------------------------------------
     def start(self) -> None:
@@ -104,6 +114,7 @@ class SampleSource:
                 self._state.delay_seconds = max(0.0, float(delay_seconds))
             if stopped is not None:
                 self._state.stopped = bool(stopped)
+            self._revision += 1
 
     @property
     def state(self) -> SourceState:
